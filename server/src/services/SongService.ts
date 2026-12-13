@@ -90,7 +90,6 @@ export class SongService implements ISongService {
     const combinedStream = new PassThrough();
     this.activeSources.set(id, combinedStream);
 
-    let fwFinishedOk = false;
     let cleanedUp = false;
 
     const handleCleanUpError = async (err: Error) => {
@@ -138,41 +137,24 @@ export class SongService implements ISongService {
           combinedStream.end();
       });
 
-      audiostream.on('close', () => {
-        if (!fwFinishedOk && !cleanedUp)
-          void handleCleanUpError(new Error('Stream closed before filewriter finished'));
-      });
-
-      audiostream.on('error', err => {
-        console.error(`Audio stream error for ${id}`, err);
-        void handleCleanUpError(err);
-      });
-
       //------------end of audio stream--------------------------------
 
-      //FILE WRITER
       fileWriter.on('error', err => {
         console.error(`File writer error for ${id} (${localPath})`, err);
         void handleCleanUpError(err);
       });
-
-      fileWriter.on('finish', async () => {
-        fwFinishedOk = true;
+      void (async () => {
         try {
+          await pipeline(audiostream, fileWriter);
           const stats = fs.statSync(localPath);
-          if (stats.size > 0) {
-            await this.songRepository.setSongState(id, "Ready");
-            this.activeSources.delete(id);
-          } else throw new Error('File is empty');
+          if (stats.size <= 0) throw new Error('File is empty');
+          await this.songRepository.setSongState(id, 'Ready');
+          this.activeSources.delete(id);
         } catch (error) {
-          if (error instanceof Error)
-            void handleCleanUpError(error);
+          await handleCleanUpError(error instanceof Error ? error : new Error(String(error)));
         }
-      });
-      //-------------------end of file writer-------------------------
-      void pipeline(audiostream, fileWriter).catch(err => {
-        void handleCleanUpError(err instanceof Error ? err : new Error(String(err)));
-      });
+      })();
+
     } catch (error) {
       console.error(`Error connecting to microservice for song ${id}`, error);
       await handleCleanUpError(error instanceof Error ? error : new Error(String(error)));
