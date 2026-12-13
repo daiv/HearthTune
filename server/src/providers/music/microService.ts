@@ -41,10 +41,34 @@ export class MicroServiceProvider implements ISongsProvider {
   }
   async getAudioStream(id: string): Promise<Readable> {
     const { expiresAt, signature } = this.authService.createMicroserviceToken();
-    const response = await fetch(`${this.URL}/audio/${id}`, this.addHeaders(expiresAt, signature));
+    const URL = `${this.URL}/audio/${id}`;
+    const INIT = this.addHeaders(expiresAt, signature);
+    const response = await fetch(URL, INIT);
 
-    if (!response.ok || !response.body) throw new Error(`error getting audio stream: ${response.statusText}`);
+    console.log(`[getAudioStream] id=${id} status=${response.status} ok=${response.ok}`);
 
-    return Readable.fromWeb(response.body as unknown as import("node:stream/web").ReadableStream);
+    if (!response.ok || !response.body) {
+      throw new Error(`error getting audio stream: ${response.statusText}`);
+    }
+
+    const stream = Readable.fromWeb(response.body as unknown as import("node:stream/web").ReadableStream);
+    let bytesRead = 0;
+
+    stream.on('data', (chunk: Buffer) => {
+      bytesRead += chunk.length;
+    });
+
+    const head = `[getAudioStream] id=${id} stream `;
+    stream.on('end', () => {
+      console.log(`${head}'end' after ${bytesRead} bytes`);
+    });
+    stream.on('close', () => {
+      console.log(`${head}'close' after ${bytesRead} bytes`);
+    });
+    stream.on('error', err => {
+      console.error(`${head}'error' after ${bytesRead} bytes`, err);
+    });
+
+    return stream;
   }
 }
