@@ -100,7 +100,7 @@ export const usePlayerManager = () => {
 
       console.log('playing id ', queueRef.current[songIndexRef.current]?.id);
       console.log('songIndex', songIndexRef.current);
-      if (!activeIndex || activeIndex >= queueRef.current.length) return;
+      if (activeIndex == null || activeIndex < 0 || activeIndex >= queueRef.current.length) return;
 
       if (!isLastSongRef.current) await signTrackAtPosition(activeIndex + 1);
     });
@@ -123,13 +123,18 @@ export const usePlayerManager = () => {
   }
 
   const signTrackAtPosition = async (position: number): Promise<void> => {
-    if (position >= queueRef.current.length) return;
+    if (position < 0 || position >= queueRef.current.length) return;
 
     const currentSong = queueRef.current[position];
 
-    if (currentSong.url && currentSong.url !== 'empty') return;
+    const signedSong: Song = await updateSongWithSignedUrl(currentSong);
 
-    const signedSong: Song = await updateSongWithSignedUrl(queueRef.current[position]);
+    if (!signedSong.url ||
+      (
+        signedSong.url &&
+        currentSong.url === signedSong.url
+      )
+    ) return;
 
     const signedTrack: Track = songToTrack(signedSong);
 

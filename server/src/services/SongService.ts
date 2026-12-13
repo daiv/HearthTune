@@ -1,4 +1,5 @@
 import { PassThrough } from "node:stream";
+import { pipeline } from 'node:stream/promises';
 import { ISongService, ISongsProvider, ISongRepository } from "@/interfaces";
 import fs from 'fs';
 import { SongResponse } from "../types/types";
@@ -79,7 +80,7 @@ export class SongService implements ISongService {
     if (!song) song = await this.saveSongOnDb(id, provider, userId);
     if (!song) throw new ServerError('Unable to get song info');
 
-    if (song.downloadStatus === "Ready" && fs.existsSync(join(this.PATH, `${id}.m4a`)))
+    if (song.downloadStatus === "Ready" && fs.existsSync(localPath))
       return { type: 'local', localPath };
 
     if (this.activeSources.has(id)) {
@@ -89,40 +90,74 @@ export class SongService implements ISongService {
     const combinedStream = new PassThrough();
     this.activeSources.set(id, combinedStream);
 
+    let fwFinishedOk = false;
+    let cleanedUp = false;
+
+    const handleCleanUpError = async (err: Error) => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+
+      console.error(`Download failed for ${id}: ${err.message}`);
+      this.activeSources.delete(id);
+
+      if (!combinedStream.destroyed && !combinedStream.writableEnded)
+        combinedStream.destroy(err);
+
+      try {
+        await this.songRepository.setSongState(id, 'Error');
+      } catch (dbError) {
+        console.error(`Failed setting Error state for ${id}:`, dbError);
+      }
+
+      if (fs.existsSync(localPath)) {
+        try {
+          console.warn('Removing incomplete file: ', localPath);
+          fs.unlinkSync(localPath);
+        } catch (error) {
+          console.error(error);
+        }
+      }
+    };
+
+
     try {
       await this.songRepository.setSongState(id, "Downloading");
 
       const audiostream = await provider.getAudioStream(id);
       const fileWriter = fs.createWriteStream(localPath);
 
-      audiostream.pipe(fileWriter);
-      audiostream.pipe(combinedStream);
+      // AUDIO STREAM
 
+      audiostream.on('data', (chunk: Buffer) => {
+        if (!combinedStream.destroyed && !combinedStream.writableEnded)
+          combinedStream.write(chunk);
+      });
 
-      const handleCleanUpError = async (err: Error) => {
-        console.error(err.message);
-        if (!this.activeSources.has(id)) return;
-        this.activeSources.delete(id);
-        await this.songRepository.setSongState(id, "Error");
-        combinedStream.destroy(err);
-        if (fs.existsSync(localPath)) {
-          try {
-            console.warn('removing empty file: ', localPath);
-            fs.unlinkSync(localPath);
-          } catch (error) {
-            console.error(error);
-          }
-        }
-      };
+      audiostream.on('end', () => {
+        if (!combinedStream.destroyed && !combinedStream.writableEnded)
+          combinedStream.end();
+      });
 
-      audiostream.on('error', handleCleanUpError);
-      fileWriter.on('error', handleCleanUpError);
+      audiostream.on('close', () => {
+        if (!fwFinishedOk && !cleanedUp)
+          void handleCleanUpError(new Error('Stream closed before filewriter finished'));
+      });
 
-      audiostream.on('end', async () => {
-        combinedStream.end();
+      audiostream.on('error', err => {
+        console.error(`Audio stream error for ${id}`, err);
+        void handleCleanUpError(err);
+      });
+
+      //------------end of audio stream--------------------------------
+
+      //FILE WRITER
+      fileWriter.on('error', err => {
+        console.error(`File writer error for ${id} (${localPath})`, err);
+        void handleCleanUpError(err);
       });
 
       fileWriter.on('finish', async () => {
+        fwFinishedOk = true;
         try {
           const stats = fs.statSync(localPath);
           if (stats.size > 0) {
@@ -131,14 +166,16 @@ export class SongService implements ISongService {
           } else throw new Error('File is empty');
         } catch (error) {
           if (error instanceof Error)
-            handleCleanUpError(error);
+            void handleCleanUpError(error);
         }
+      });
+      //-------------------end of file writer-------------------------
+      void pipeline(audiostream, fileWriter).catch(err => {
+        void handleCleanUpError(err instanceof Error ? err : new Error(String(err)));
       });
     } catch (error) {
       console.error(`Error connecting to microservice for song ${id}`, error);
-      this.activeSources.delete(id);
-      await this.songRepository.setSongState(id, "Error");
-      combinedStream.destroy(error instanceof Error ? error : new Error(String(error)));
+      await handleCleanUpError(error instanceof Error ? error : new Error(String(error)));
       throw error;
     }
 
